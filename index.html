@@ -1409,6 +1409,20 @@
       font-size: 14px;
     }
 
+    .euro-note-box {
+      margin-top: 14px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-medium);
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--red-dark);
+    }
+    body.dark-mode .euro-note-box {
+      color: #ffc2d9;
+    }
+
     /* TOAST */
     .toast-container {
       position: fixed;
@@ -1468,6 +1482,7 @@
           <span id="headerEventTitle">Control de Taquilla · Función</span>
           <span class="pill-aforo" id="headerAforoPill">AFORO 260</span>
           <span class="pill-aforo" id="syncStatusPill" style="background:rgba(255,255,255,0.22);">☁ Conectando…</span>
+          <span class="pill-aforo" id="euroRatePill" style="background:rgba(255,255,255,0.22);">€ BCV: cargando…</span>
         </h1>
         <p id="headerEventSubtitle">Distribución de Butacas · Palco Izq/Der (20 + 20) a $20</p>
       </div>
@@ -1833,8 +1848,8 @@
             <input type="number" step="0.5" min="0" inputmode="decimal" id="cfgPricePres" />
           </div>
           <div class="form-group">
-            <label for="cfgExchangeRate">Tasa Referencial Bs/$ (opcional)</label>
-            <input type="number" step="0.01" min="0" inputmode="decimal" id="cfgExchangeRate" placeholder="0 para ocultar" />
+            <label for="cfgExchangeRate">Tasa Respaldo Bs/€ (0 = auto API)</label>
+            <input type="number" step="0.01" min="0" inputmode="decimal" id="cfgExchangeRate" placeholder="0 para usar API Euro" />
           </div>
         </div>
 
@@ -1876,6 +1891,7 @@
      *    - Palco Presidencial: 9 (Filas P1-P2)
      *************************************************************************/
     const STORAGE_KEY = 'taquilla_teatro_260_rosa_rojo_v4';
+    const EURO_API_URL = 'https://ve.dolarapi.com/v1/euros/oficial';
 
     const ZONES = {
       patio: { id: 'patio', name: 'Patio', capacity: 124 },
@@ -1947,6 +1963,59 @@
     let zoomLevel = 1;
     let historyStack = [];
     let roomCode = 'sala_principal_260';
+    let currentEuroRate = null;
+
+    function formatMontoLabel(num) {
+      const n = Number(num || 0);
+      return Number.isInteger(n) ? String(n) : n.toFixed(2);
+    }
+
+    function buildEuroPaymentLine(amountUsd, rate) {
+      const cleanUsd = Number(amountUsd || 0);
+      const validRate = Number(rate);
+      if (!validRate || validRate <= 0) {
+        return `Pago ${formatMontoLabel(cleanUsd)}$, tasa del día no disponible`;
+      }
+      const totalBs = (cleanUsd * validRate).toFixed(2);
+      return `Pago ${formatMontoLabel(cleanUsd)}$, a la tasa del día sería ${totalBs} Bs.`;
+    }
+
+    function setEuroPill(rate) {
+      const el = document.getElementById('euroRatePill');
+      if (!el) return;
+      if (rate && rate > 0) {
+        el.textContent = `€ BCV: ${Number(rate).toFixed(2)} Bs`;
+      } else {
+        el.textContent = '€ BCV: sin tasa';
+      }
+    }
+
+    function fetchDailyEuroRate(force = false) {
+      if (!force && currentEuroRate && currentEuroRate > 0) {
+        return Promise.resolve(currentEuroRate);
+      }
+      return fetch(EURO_API_URL, { cache: 'no-store' })
+        .then(res => {
+          if (!res.ok) throw new Error('HTTP ' + res.status);
+          return res.json();
+        })
+        .then(data => {
+          const rate = Number(data && (data.promedio != null ? data.promedio : (data.venta != null ? data.venta : data.compra)));
+          if (rate > 0) {
+            currentEuroRate = rate;
+            setEuroPill(currentEuroRate);
+            updateSidebar();
+            return currentEuroRate;
+          }
+          throw new Error('Tasa inválida');
+        })
+        .catch(() => {
+          const fallback = Number(config.exchangeRate || 0) > 0 ? Number(config.exchangeRate) : null;
+          currentEuroRate = fallback;
+          setEuroPill(currentEuroRate);
+          return currentEuroRate;
+        });
+    }
 
     function sanitizeRoomCode(val) {
       const clean = String(val || 'sala_principal_260')
@@ -2218,7 +2287,8 @@
             rec?.name || '',
             rec?.phone || '',
             rec?.idDoc || '',
-            rec?.ref || ''
+            rec?.ref || '',
+            rec?.bsSummary || ''
           ].join(' ').toLowerCase();
           matchesSearch = hay.includes(q);
           if (matchesSearch) btn.classList.add('search-match');
@@ -2321,8 +2391,9 @@
       document.getElementById('floatTotal').textContent = `Total: ${formatMoney(total)} · ${ids.slice(0, 4).join(', ')}${ids.length > 4 ? '…' : ''}`;
 
       const bsEl = document.getElementById('selBsEstimate');
-      if (config.exchangeRate > 0) {
-        bsEl.textContent = `≈ Bs. ${(total * config.exchangeRate).toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      const activeRate = currentEuroRate || (config.exchangeRate > 0 ? config.exchangeRate : null);
+      if (activeRate && total > 0) {
+        bsEl.textContent = buildEuroPaymentLine(total, activeRate);
       } else {
         bsEl.textContent = '';
       }
@@ -2464,32 +2535,49 @@
       const customPriceRaw = document.getElementById('inputCustomPrice').value.trim();
       const customPrice = customPriceRaw !== '' ? Number(customPriceRaw) : null;
 
-      pushHistory();
-      const now = new Date().toLocaleString('es-VE');
+      fetchDailyEuroRate(true).then((rate) => {
+        pushHistory();
+        const now = new Date().toLocaleString('es-VE');
 
-      ids.forEach(id => {
-        const prevCheckin = seatRecords[id]?.checkedIn || false;
-        seatRecords[id] = {
-          status,
-          payment: status === 'cortesia' ? 'Cortesía' : payment,
-          name,
-          phone,
-          idDoc,
-          ref,
-          customPrice,
-          checkedIn: status === 'bloqueado' ? false : prevCheckin,
-          updatedAt: now
-        };
+        const totalOrderUsd = ids.reduce((acc, id) => {
+          if (status === 'cortesia' || status === 'bloqueado') return acc;
+          if (customPrice !== null && !Number.isNaN(customPrice)) return acc + customPrice;
+          return acc + Number(config.prices[seatMeta[id].zone] ?? 0);
+        }, 0);
+
+        const orderSummary = buildEuroPaymentLine(totalOrderUsd, rate);
+
+        ids.forEach(id => {
+          const prevCheckin = seatRecords[id]?.checkedIn || false;
+          const unitUsd = (status === 'cortesia' || status === 'bloqueado')
+            ? 0
+            : (customPrice !== null && !Number.isNaN(customPrice) ? customPrice : Number(config.prices[seatMeta[id].zone] ?? 0));
+
+          seatRecords[id] = {
+            status,
+            payment: status === 'cortesia' ? 'Cortesía' : payment,
+            name,
+            phone,
+            idDoc,
+            ref,
+            customPrice,
+            euroRate: rate || null,
+            bsSummary: buildEuroPaymentLine(unitUsd, rate),
+            orderBsSummary: orderSummary,
+            checkedIn: status === 'bloqueado' ? false : prevCheckin,
+            updatedAt: now
+          };
+        });
+
+        saveState();
+        selectedSeats.clear();
+        document.getElementById('seatForm').reset();
+        updateAll();
+        showToast(`✓ ${ids.length} ${ids.length === 1 ? 'asiento guardado' : 'asientos guardados'} · ${orderSummary}`);
+        if (window.innerWidth <= 1140) {
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
       });
-
-      saveState();
-      selectedSeats.clear();
-      document.getElementById('seatForm').reset();
-      updateAll();
-      showToast(`✓ ${ids.length} ${ids.length === 1 ? 'asiento guardado' : 'asientos guardados'} como ${status.toUpperCase()}`);
-      if (window.innerWidth <= 1140) {
-        window.scrollTo({ top: 0, behavior: 'smooth' });
-      }
     });
 
     document.getElementById('btnReleaseSeats').addEventListener('click', () => {
@@ -2527,27 +2615,35 @@
       const total = ids.reduce((acc, id) => acc + getSeatPrice(id), 0);
       const zonesUsed = [...new Set(ids.map(id => ZONES[seatMeta[id].zone].name))].join(', ');
 
-      const html = `
-        <div class="receipt-card">
-          <h4>🎭 ${config.title}</h4>
-          <p style="font-size:12.5px;color:var(--text-muted);">${config.subtitle}</p>
-          <div style="margin:12px 0;font-size:19px;font-weight:900;color:var(--red-primary);">
-            Butacas: ${ids.join(', ')}
+      fetchDailyEuroRate(false).then((liveRate) => {
+        const rateToUse = rec.euroRate || liveRate;
+        const paymentLine = buildEuroPaymentLine(total, rateToUse);
+
+        const html = `
+          <div class="receipt-card">
+            <h4>🎭 ${config.title}</h4>
+            <p style="font-size:12.5px;color:var(--text-muted);">${config.subtitle}</p>
+            <div style="margin:12px 0;font-size:19px;font-weight:900;color:var(--red-primary);">
+              Butacas: ${ids.join(', ')}
+            </div>
+            <div class="receipt-grid">
+              <div><strong>Asistente:</strong><br>${rec.name || 'No especificado'}</div>
+              <div><strong>Estado:</strong><br>${rec.status.toUpperCase()}</div>
+              <div><strong>Zona:</strong><br>${zonesUsed}</div>
+              <div><strong>Total:</strong><br>${formatMoney(total)}</div>
+              <div><strong>Teléfono:</strong><br>${rec.phone || '—'}</div>
+              <div><strong>Pago / Ref:</strong><br>${rec.payment || '—'} ${rec.ref ? '(' + rec.ref + ')' : ''}</div>
+            </div>
+            <div class="euro-note-box">
+              ${paymentLine}${rateToUse ? ` (Tasa Euro: ${Number(rateToUse).toFixed(2)} Bs.)` : ''}
+            </div>
           </div>
-          <div class="receipt-grid">
-            <div><strong>Asistente:</strong><br>${rec.name || 'No especificado'}</div>
-            <div><strong>Estado:</strong><br>${rec.status.toUpperCase()}</div>
-            <div><strong>Zona:</strong><br>${zonesUsed}</div>
-            <div><strong>Total:</strong><br>${formatMoney(total)}</div>
-            <div><strong>Teléfono:</strong><br>${rec.phone || '—'}</div>
-            <div><strong>Pago / Ref:</strong><br>${rec.payment || '—'} ${rec.ref ? '(' + rec.ref + ')' : ''}</div>
-          </div>
-        </div>
-      `;
-      document.getElementById('receiptContent').innerHTML = html;
-      document.getElementById('receiptContent').dataset.copyText =
-        `🎟 *${config.title}*\n${config.subtitle}\n• *Asientos:* ${ids.join(', ')}\n• *Zona:* ${zonesUsed}\n• *Nombre:* ${rec.name || 'N/A'}\n• *Estado:* ${rec.status.toUpperCase()}\n• *Total:* ${formatMoney(total)}\n• *Pago:* ${rec.payment || ''} ${rec.ref ? '(' + rec.ref + ')' : ''}`;
-      openModal('modalReceipt');
+        `;
+        document.getElementById('receiptContent').innerHTML = html;
+        document.getElementById('receiptContent').dataset.copyText =
+          `🎟 *${config.title}*\n${config.subtitle}\n• *Asientos:* ${ids.join(', ')}\n• *Zona:* ${zonesUsed}\n• *Nombre:* ${rec.name || 'N/A'}\n• *Estado:* ${rec.status.toUpperCase()}\n• *Total:* ${formatMoney(total)}\n• *Pago:* ${rec.payment || ''} ${rec.ref ? '(' + rec.ref + ')' : ''}\n• ${paymentLine}`;
+        openModal('modalReceipt');
+      });
     });
 
     document.getElementById('btnCopyReceipt').addEventListener('click', async () => {
@@ -2595,6 +2691,7 @@
       if (rec) {
         if (rec.name) html += `<div>Asistente: ${rec.name}</div>`;
         if (rec.phone) html += `<div>Tel: ${rec.phone}</div>`;
+        if (rec.bsSummary) html += `<div style="color:#fbcfe8;">${rec.bsSummary}</div>`;
         if (rec.checkedIn) html += `<div style="color:#fbcfe8;">✓ Ingresó a la sala</div>`;
       }
       tooltipEl.innerHTML = html;
@@ -2650,7 +2747,7 @@
           <td>${rec.name || '<span style="opacity:0.5;">Sin nombre</span>'}</td>
           <td>${rec.phone || ''}${rec.idDoc ? '<br><small>' + rec.idDoc + '</small>' : ''}</td>
           <td>${rec.payment || '—'}${rec.ref ? '<br><small>Ref: ' + rec.ref + '</small>' : ''}</td>
-          <td><strong>${formatMoney(getSeatPrice(id))}</strong></td>
+          <td><strong>${formatMoney(getSeatPrice(id))}</strong>${rec.bsSummary ? '<br><small>' + rec.bsSummary + '</small>' : ''}</td>
           <td>
             ${rec.status === 'bloqueado' ? '—' : `
               <button class="btn btn-sm ${rec.checkedIn ? 'btn-primary' : 'btn-soft'}" data-ci="${id}">
@@ -2792,7 +2889,7 @@
 
     // Export CSV (Excel)
     document.getElementById('btnExportCSV').addEventListener('click', () => {
-      const headers = ['Asiento', 'Fila', 'Numero', 'Zona', 'Estado', 'Precio ($)', 'Nombre', 'Telefono', 'Cedula', 'Metodo Pago', 'Referencia', 'Check-in', 'Actualizado'];
+      const headers = ['Asiento', 'Fila', 'Numero', 'Zona', 'Estado', 'Precio ($)', 'Tasa Euro', 'Detalle Bs', 'Nombre', 'Telefono', 'Cedula', 'Metodo Pago', 'Referencia', 'Check-in', 'Actualizado'];
       const rows = [headers.join(',')];
 
       Object.values(seatMeta).forEach(meta => {
@@ -2806,6 +2903,8 @@
           ZONES[meta.zone].name,
           status.toUpperCase(),
           price.toFixed(2),
+          rec.euroRate || '',
+          rec.bsSummary || '',
           rec.name || '',
           rec.phone || '',
           rec.idDoc || '',
@@ -3042,6 +3141,7 @@
     loadState();
     renderMapSkeleton();
     updateAll();
+    fetchDailyEuroRate(true);
     initFirebaseSync();
   </script>
 </body>
